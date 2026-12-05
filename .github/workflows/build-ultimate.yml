@@ -152,21 +152,21 @@ jobs:
           ls -la LiveContainer/Dependencies
           ls -la LiveContainer/Dependencies/StikPairFFI.xcframework
 
-      - name: Cache Built-in LCAnimeTheme v1.3.6 & LCModHub v1.5.1
+      - name: Cache Built-in LCAnimeTheme v1.4.1 & LCModHub v1.5.1
         id: modules-cache
         uses: actions/cache@v4
         with:
           path: dist/builtin-modules
-          key: builtin-modules-lcat-140-lcmh-151-v1
+          key: builtin-modules-lcat-141-lcmh-151-v1
 
-      - name: Fetch LCAnimeTheme v1.4.0 & LCModHub v1.5.1 Release Artifacts
+      - name: Fetch LCAnimeTheme v1.4.1 & LCModHub v1.5.1 Release Artifacts
         if: steps.modules-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p dist/builtin-modules
           curl -fsSL -o dist/builtin-modules/LCAnimeTheme.dylib \
-            "https://github.com/okokupo/LCAnimeTheme/releases/download/v1.4.0/LCAnimeTheme.dylib"
+            "https://github.com/okokupo/LCAnimeTheme/releases/download/v1.4.1/LCAnimeTheme.dylib"
           curl -fsSL -o dist/builtin-modules/KanameRana_Default.lctheme \
-            "https://github.com/okokupo/LCAnimeTheme/releases/download/v1.4.0/KanameRana_Default.lctheme"
+            "https://github.com/okokupo/LCAnimeTheme/releases/download/v1.4.1/KanameRana_Default.lctheme"
           curl -fsSL -o dist/builtin-modules/LCModHub.dylib \
             "https://github.com/123huaiyy/LCModHub/releases/download/v1.5.1/LCModHub.dylib"
           ls -lh dist/builtin-modules
