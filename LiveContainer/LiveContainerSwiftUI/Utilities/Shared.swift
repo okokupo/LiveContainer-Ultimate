@@ -327,7 +327,7 @@ class SharedModel: ObservableObject {
             let key = ObjectIdentifier(info)
             if let stamp = appInfoFileStamps[key], stamp.mtime == mtime, stamp.size == size { continue }
             appInfoFileStamps[key] = (mtime, size)
-            _ = info.reloadInfoFromDisk()
+            _ = info.reloadFromDisk()
         }
         appInfoFileStamps = appInfoFileStamps.filter { seen.contains($0.key) }
     }
