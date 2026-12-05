@@ -289,32 +289,8 @@
 - (void)save {
     if(!_autoSaveDisabled) {
         [_info writeBinToFile:[NSString stringWithFormat:@"%@/LCAppInfo.plist", _bundlePath] atomically:YES];
-        // Every property write of LC's own UI funnels through here (and each one rewrites LCAppInfo.plist). The built-in
-        // theme module keeps a list of its own, built from the app folders: it listens for this name and rescans right
-        // away instead of on its 1 Hz disk probe. The string must stay byte-identical to the theme's
-        // LCATHostAppListDidChangeNotification (LCAnimeTheme/Sources/LCATCommon.m).
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"LCAppListDidChange" object:self];
     }
 
-}
-
-// Replaces the values held in memory with what LCAppInfo.plist holds now, for a change made behind this object's back
-// (the built-in theme module, Files), so everyone holding the object sees the new values at once. Returns NO and changes
-// nothing when this object is read-only, the file cannot be read, or already matches. Never writes.
-- (BOOL)reloadInfoFromDisk {
-    if(_autoSaveDisabled || !_bundlePath) {
-        return NO;
-    }
-    NSDictionary *onDisk = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/LCAppInfo.plist", _bundlePath]];
-    if(!onDisk) {
-        return NO;
-    }
-    if([_info isEqualToDictionary:onDisk]) {
-        return NO;
-    }
-    [_info removeAllObjects];
-    [_info addEntriesFromDictionary:onDisk];
-    return YES;
 }
 
 - (void)patchExecAndSignIfNeedWithCompletionHandler:(void(^)(bool success, NSString* errorInfo))completetionHandler progressHandler:(void(^)(NSProgress* progress))progressHandler forceSign:(BOOL)forceSign {
@@ -570,8 +546,6 @@
 - (void)setIsHidden:(bool)isHidden {
     _info[@"isHidden"] = [NSNumber numberWithBool:isHidden];
     [self save];
-    // Also flipped from outside LC's own UI (e.g. a tweak module): SharedModel listens and moves the app between its lists.
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"LCAppHiddenFlagDidChange" object:self];
     
 }
 

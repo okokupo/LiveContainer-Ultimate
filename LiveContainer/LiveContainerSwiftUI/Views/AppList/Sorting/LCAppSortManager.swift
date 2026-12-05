@@ -63,8 +63,6 @@ class LCAppSortManager: ObservableObject {
     
     @AppStorage("LCAppSortType", store: LCUtils.appGroupUserDefault) var appSortType: AppSortType = .defaultOrder {
         didSet {
-            // The theme module follows the shared custom order only while this is "custom": let it re-read.
-            DataManager.shared.model.noteAppListChanged()
             self.sortedApps = self.getSortedApps(DataManager.shared.model.apps, sortType: self.appSortType, customSortOrder: self.customSortOrder)
             if DataManager.shared.model.isHiddenAppUnlocked {
                 self.sortedHiddenApps = self.getSortedApps(DataManager.shared.model.hiddenApps, sortType: self.appSortType, customSortOrder: self.customSortOrder)
@@ -75,8 +73,6 @@ class LCAppSortManager: ObservableObject {
     @Published var customSortOrder: [String] {
         didSet {
             LCUtils.appGroupUserDefault.set(customSortOrder, forKey: "LCCustomSortOrder")
-            // Dragged in LC's own list: tell the theme module, which shows this order when it is in custom mode too.
-            DataManager.shared.model.noteAppListChanged()
         }
     }
     

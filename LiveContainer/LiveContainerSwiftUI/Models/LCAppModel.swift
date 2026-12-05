@@ -221,48 +221,12 @@ class LCAppModel: ObservableObject, Hashable, Identifiable {
         hasher.combine(ObjectIdentifier(self))
     }
     
-    /// Picks up data containers bound or unbound while LC stayed open. The theme module writes LCAppInfo.plist and
-    /// only sometimes the live LCAppInfo object, so both it and this model's snapshot (read once in init) can be behind
-    /// the file; a launch would then miss the bound folder and mint an empty default container instead. Mirrors the
-    /// file into the live object in memory only when the two disagree, then rebuilds the lists a launch reads.
-    /// Also run when the app settings screen appears: that screen shows (and on edit writes back) the snapshot, so a
-    /// container bound from the theme in the meantime was missing there until the next launch. No file is written.
-    func refreshContainersFromDisk() {
-        var adoptedDefault = false
-        if !appInfo.autoSaveDisabled, let path = appInfo.bundlePath(),
-           let meta = NSDictionary(contentsOfFile: path + "/LCAppInfo.plist") as? [String : Any] {
-            let onDisk = (meta["LCContainers"] as? [Any])?.compactMap { $0 as? [String : Any] } ?? []
-            let live = appInfo.containerInfo as? [[String : Any]] ?? []
-            func folderNames(_ list: [[String : Any]]) -> [String] { list.map { ($0["folderName"] as? String) ?? "" } }
-            let namesDiffer = folderNames(onDisk) != folderNames(live)
-            // An empty file is only trusted over a non-empty object when everything remembered is an external binding
-            // (bookmark-backed); a plain container missing from the file would otherwise be dropped and re-minted empty.
-            let containersDiffer = namesDiffer && !(onDisk.isEmpty && live.contains(where: { $0["bookmarkData"] == nil }))
-            let defaultFolder = meta["LCDataUUID"] as? String
-            let defaultDiffers = (defaultFolder?.isEmpty == false) && defaultFolder != appInfo.dataUUID
-            if containersDiffer || defaultDiffers {
-                appInfo.autoSaveDisabled = true   // the file already holds these values: adopt them without writing anything back
-                if containersDiffer { appInfo.containerInfo = onDisk }
-                if defaultDiffers, let defaultFolder = defaultFolder { appInfo.dataUUID = defaultFolder; adoptedDefault = true }
-                appInfo.autoSaveDisabled = false
-            }
-        }
-        let fresh = appInfo.containers
-        if adoptedDefault || fresh.map({ $0.folderName }) != uiContainers.map({ $0.folderName }) {
-            let selectedFolder = uiSelectedContainer?.folderName
-            uiContainers = fresh
-            uiDefaultDataFolder = appInfo.dataUUID
-            uiSelectedContainer = fresh.first(where: { $0.folderName == selectedFolder }) ?? fresh.first(where: { $0.folderName == uiDefaultDataFolder })
-        }
-    }
-
     // You should let LCAppModel.runApp to decide whether to run in multitask mode, but you may override the multitask parameter if necessary
     func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil) async throws{
         if isAppRunning {
             return
         }
         
-        refreshContainersFromDisk()
         if uiContainers.isEmpty {
             let newName = NSUUID().uuidString
             let newContainer = LCContainer(folderName: newName, name: newName, isShared: uiIsShared)
