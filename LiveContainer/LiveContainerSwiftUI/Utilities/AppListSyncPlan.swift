@@ -9,7 +9,7 @@
 
 import Foundation
 
-enum AppListSyncPlan {
+struct AppListSyncPlan {
     /// Bundle keys that no longer exist on disk, in list order.
     var removed: [String] = []
     /// Bundle keys whose hidden flag no longer matches the list they currently sit in, in list order.
