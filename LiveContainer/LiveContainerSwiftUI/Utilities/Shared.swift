@@ -110,6 +110,9 @@ class SharedModel: ObservableObject {
     }
 
     // MARK: - Keep the app lists aligned with the app folders on disk
+    /// Diagnostic build only: the last app-list sync (reason, duration) and the list hand-offs, shown on screen.
+    @Published var appListSyncTrace = ""
+    var appListNoteCount = 0
 
     /// Posted by `LCAppInfo.setIsHidden:` whenever the flag changed; LC's own UI and tweak modules both go through it.
     static let appHiddenFlagDidChange = Notification.Name("LCAppHiddenFlagDidChange")
@@ -175,6 +178,7 @@ class SharedModel: ObservableObject {
         let plan = AppListSyncPlan.make(visible: visible, hidden: hidden, onDisk: onDisk.union(appListPendingRemoval), isHiddenNow: isHiddenNow)
         let applied = AppListSyncPlan.apply(plan: plan, visible: visible, hidden: hidden, isHiddenNow: isHiddenNow)
         let elapsedMs = Int(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+        appListSyncTrace = "\(reason) sync \(elapsedMs)ms apps=\(all.count)"
         Self.appListSyncLog.debug("sync reason=\(reason, privacy: .public) apps=\(all.count) ms=\(elapsedMs) removed=\(plan.removed.count) moved=\(plan.moved.count) pending=\(self.appListPendingRemoval.count) applied=\(applied == nil ? "no" : "yes")")
         guard let (newVisible, newHidden) = applied else { return }
         // Confirmed uninstalled: retire the LCAppInfo of every model that described such a bundle, before the lists
@@ -238,6 +242,7 @@ class SharedModel: ObservableObject {
     /// One sync pass right away, for the moments the stock list is about to be shown or the app has just come back.
     /// Followed by a look at the app folders for anything that appeared without LC's install flow.
     func requestAppListSync(reason: String, trustMissing: Bool = false) {
+        let traceStart = CFAbsoluteTimeGetCurrent()
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.requestAppListSync(reason: reason, trustMissing: trustMissing) }
             return
@@ -246,6 +251,7 @@ class SharedModel: ObservableObject {
         appListSyncWorkItem = nil
         syncAppListsWithDisk(reason: reason, trustMissing: trustMissing)
         adoptAppsAddedFromDisk()
+        appListSyncTrace += " total \(Int((CFAbsoluteTimeGetCurrent() - traceStart) * 1000))ms"
     }
 
     /// Passive hooks only: the hidden flag, the app coming back to the foreground, the theme module handing the screen
@@ -286,6 +292,7 @@ class SharedModel: ObservableObject {
     /// the sort order dragged in LC's own list), so it rescans at once instead of on its next disk probe.
     func noteAppListChanged() {
         guard !appListChangeNotesSuppressed else { return }
+        appListNoteCount += 1
         NotificationCenter.default.post(name: Self.appListDidChange, object: self)
     }
 

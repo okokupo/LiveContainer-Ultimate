@@ -94,6 +94,18 @@ struct LCTabView: View {
                 .navigationBarTitleDisplayMode(.inline)
             }
         }
+        .overlay(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(sharedModel.appListSyncTrace.isEmpty ? "SYNC -" : "SYNC \(sharedModel.appListSyncTrace)")
+                Text("notes \(sharedModel.appListNoteCount) · tab \(sharedModel.selectedTab)")
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .padding(6)
+            .background(Color.black.opacity(0.8))
+            .foregroundColor(.yellow)
+            .padding(.top, 90)
+            .allowsHitTesting(false)
+        }
         .task {
             closeDuplicatedWindow()
             checkLastLaunchError()
