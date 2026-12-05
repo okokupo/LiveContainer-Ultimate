@@ -225,7 +225,9 @@ class LCAppModel: ObservableObject, Hashable, Identifiable {
     /// only sometimes the live LCAppInfo object, so both it and this model's snapshot (read once in init) can be behind
     /// the file; a launch would then miss the bound folder and mint an empty default container instead. Mirrors the
     /// file into the live object in memory only when the two disagree, then rebuilds the lists a launch reads.
-    private func refreshContainersBeforeLaunch() {
+    /// Also run when the app settings screen appears: that screen shows (and on edit writes back) the snapshot, so a
+    /// container bound from the theme in the meantime was missing there until the next launch. No file is written.
+    func refreshContainersFromDisk() {
         var adoptedDefault = false
         if !appInfo.autoSaveDisabled, let path = appInfo.bundlePath(),
            let meta = NSDictionary(contentsOfFile: path + "/LCAppInfo.plist") as? [String : Any] {
@@ -260,7 +262,7 @@ class LCAppModel: ObservableObject, Hashable, Identifiable {
             return
         }
         
-        refreshContainersBeforeLaunch()
+        refreshContainersFromDisk()
         if uiContainers.isEmpty {
             let newName = NSUUID().uuidString
             let newContainer = LCContainer(folderName: newName, name: newName, isShared: uiIsShared)

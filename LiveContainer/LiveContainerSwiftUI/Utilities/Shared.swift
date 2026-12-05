@@ -72,9 +72,13 @@ class SharedModel: ObservableObject {
     @Published var appDataFolderNames: [String] = []
     @Published var tweakFolderNames: [String] = []
     
-    @Published var apps : [LCAppModel] = []
+    @Published var apps : [LCAppModel] = [] {
+        didSet { noteAppListChanged() }
+    }
     @Published var arm32EmuApps : [LCAppModel] = []
-    @Published var hiddenApps : [LCAppModel] = []
+    @Published var hiddenApps : [LCAppModel] = [] {
+        didSet { noteAppListChanged() }
+    }
     
     @Published var pidCallback : ((NSNumber, Error?) -> Void)? = nil
     
@@ -112,12 +116,26 @@ class SharedModel: ObservableObject {
     /// Posted by LCAnimeTheme right before it hands the screen back to the stock list, both with the module bundled
     /// (built-in mode) and with it injected as a tweak. Matched by name on purpose: no module, no notification.
     static let themeSettingsDidChange = Notification.Name("LCATSettingsDidChangeNotification")
+    /// Posted by `LCAppInfo.save` and whenever `apps` / `hiddenApps` change. LCAnimeTheme listens for exactly this name
+    /// and rescans its own list at once (install, uninstall, hide, share / unshare, JIT, containers, launch date...).
+    static let appListDidChange = Notification.Name("LCAppListDidChange")
+    /// Posted by LCAnimeTheme right after one of its own writes changed app data on disk (hide / unhide, JIT, tweak
+    /// folder, JIT script, container binding, uninstall, custom sort order). Matched by name on purpose: no module,
+    /// no notification.
+    static let themeAppListDidChange = Notification.Name("LCATAppListDidChange")
     private static let appListSyncLog = Logger(subsystem: "com.kdt.livecontainer", category: "AppListSync")
 
     private var appListSyncObservers: [NSObjectProtocol] = []
     private var appListSyncWorkItem: DispatchWorkItem?
     /// Bundle keys found missing from disk on the previous pass; an app is removed only if it is still missing on the next pass.
     private var appListPendingRemoval = Set<String>()
+    /// Set while the lists change because of something the theme module did itself, or because of a notification that
+    /// follows a save which already told it; the module already knows, so it is not told again.
+    private var appListChangeNotesSuppressed = false
+    private var themeAppListChangeRetries = 0
+    private var themeAppListChangeRetryPending = false
+    /// LCAppInfo.plist mtime + size of every app last compared with disk, so a pass only parses files that changed.
+    private var appInfoFileStamps: [ObjectIdentifier: (mtime: Date, size: NSNumber)] = [:]
 
     private static func appListKey(_ model: LCAppModel) -> String {
         // Folder names are only unique inside one app root, so prefix with the root to keep keys unique.
@@ -126,9 +144,10 @@ class SharedModel: ObservableObject {
 
     /// Drops apps whose bundle folder has been gone from disk for two passes in a row (uninstalled from Files or a tweak
     /// module) and moves apps whose hidden flag was flipped from outside LC into the matching list. Nothing is added
-    /// here: LC's own install flow inserts new apps. Main queue only; leaves the lists alone when they already match.
-    /// `reason` names the trigger that asked for the pass; it only goes to the log.
-    func syncAppListsWithDisk(reason: String) {
+    /// here: LC's own install flow inserts new apps (see adoptAppsAddedFromDisk for the rest). Main queue only; leaves
+    /// the lists alone when they already match. `reason` names the trigger that asked for the pass; it only goes to the
+    /// log. `trustMissing` drops a missing folder on the first pass already, for passes asked for on purpose.
+    func syncAppListsWithDisk(reason: String, trustMissing: Bool = false) {
         let started = DispatchTime.now()
         let all = apps + hiddenApps
         let visible = apps.map(Self.appListKey)
@@ -141,8 +160,11 @@ class SharedModel: ObservableObject {
             }
         }
         let missing = Set(visible + hidden).subtracting(onDisk)
-        let confirmedMissing = missing.intersection(appListPendingRemoval)
-        appListPendingRemoval = missing.subtracting(confirmedMissing)
+        // A pass asked for on purpose (the theme module has just deleted a bundle folder itself; the user is about to
+        // install an IPA) takes a missing folder for real. The passive hooks still want to see it missing twice, so a
+        // gap inside an install or a move is no uninstall.
+        let confirmedMissing = trustMissing ? missing : missing.intersection(appListPendingRemoval)
+        appListPendingRemoval = trustMissing ? [] : missing.subtracting(confirmedMissing)
         if !appListPendingRemoval.isEmpty {
             // Look once more before treating a brief gap inside an install or a move as an uninstall.
             scheduleAppListSync()
@@ -162,6 +184,24 @@ class SharedModel: ObservableObject {
         if newHidden != hidden {
             hiddenApps = newHidden.compactMap { byKey[$0] }
         }
+        // A hidden flag flipped outside LC's own UI (theme module, Files) has to reach the guest URL schemes as well,
+        // exactly like changeAppVisibility does for LC's own toggle.
+        for key in plan.moved {
+            guard let model = byKey[key] else { continue }
+            if isHiddenNow(key) {
+                UserDefaults.lcShared().mutableArrayValue(forKey: "LCGuestURLSchemes")
+                    .removeObjects(in: model.appInfo.urlSchemes() as! [Any])
+            } else if multiLCStatus != 2 {
+                if let schemes = model.appInfo.urlSchemes() { addGuestURLSchemes(schemes as! [Any]) }
+            }
+        }
+    }
+
+    private func addGuestURLSchemes(_ urlSchemes: [Any]) {
+        let known = UserDefaults.lcShared().mutableArrayValue(forKey: "LCGuestURLSchemes")
+        for scheme in urlSchemes where !known.contains(scheme) {
+            known.add(scheme)
+        }
     }
 
     /// Coalesces a burst of triggers into a single sync shortly after the last one, so in-between states of an install
@@ -178,19 +218,21 @@ class SharedModel: ObservableObject {
     }
 
     /// One sync pass right away, for the moments the stock list is about to be shown or the app has just come back.
-    func requestAppListSync(reason: String) {
+    /// Followed by a look at the app folders for anything that appeared without LC's install flow.
+    func requestAppListSync(reason: String, trustMissing: Bool = false) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.requestAppListSync(reason: reason) }
+            DispatchQueue.main.async { [weak self] in self?.requestAppListSync(reason: reason, trustMissing: trustMissing) }
             return
         }
         appListSyncWorkItem?.cancel()
         appListSyncWorkItem = nil
-        syncAppListsWithDisk(reason: reason)
+        syncAppListsWithDisk(reason: reason, trustMissing: trustMissing)
+        adoptAppsAddedFromDisk()
     }
 
-    /// Passive hooks only: the hidden flag, the app coming back to the foreground, and the theme module handing the
-    /// screen back to the stock list. No file descriptors, no polling and no writes of its own. Main queue only; safe
-    /// to call again.
+    /// Passive hooks only: the hidden flag, the app coming back to the foreground, the theme module handing the screen
+    /// back to the stock list, and the theme module announcing one of its own app-data writes. No file descriptors, no
+    /// polling and no writes of its own. Main queue only; safe to call again.
     func startAppListSyncObservers() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.startAppListSyncObservers() }
@@ -200,18 +242,189 @@ class SharedModel: ObservableObject {
         let center = NotificationCenter.default
         appListSyncObservers = [
             center.addObserver(forName: Self.appHiddenFlagDidChange, object: nil, queue: .main) { [weak self] _ in
-                self?.requestAppListSync(reason: "hiddenFlag")
+                // The LCAppInfo.save that precedes this notification already told the theme module; the list move
+                // that follows must not tell it a second time.
+                self?.withAppListChangeNotesSuppressed({ self?.requestAppListSync(reason: "hiddenFlag") })
             },
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.requestAppListSync(reason: "didBecomeActive")
             },
             center.addObserver(forName: Self.themeSettingsDidChange, object: nil, queue: .main) { [weak self] _ in
-                self?.requestAppListSync(reason: "themeSettings")
+                self?.withAppListChangeNotesSuppressed({ self?.requestAppListSync(reason: "themeSettings") })
             },
             center.addObserver(forName: LCBuiltInModulesManager.themeModeDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.requestAppListSync(reason: "themeMode")
+                self?.withAppListChangeNotesSuppressed({ self?.requestAppListSync(reason: "themeMode") })
+            },
+            // Synchronous on purpose (queue: nil): the theme module posts this from its write functions on the main
+            // thread and calls its own refreshApps right after, so the stock list is already correct when that refresh
+            // settles the module's "one rescan per change" bookkeeping.
+            center.addObserver(forName: Self.themeAppListDidChange, object: nil, queue: nil) { [weak self] _ in
+                self?.handleThemeAppListChange()
             },
         ]
+    }
+
+    /// Tells the theme module that the stock list changed (install, uninstall, hide, share / unshare, a saved property,
+    /// the sort order dragged in LC's own list), so it rescans at once instead of on its next disk probe.
+    func noteAppListChanged() {
+        guard !appListChangeNotesSuppressed else { return }
+        NotificationCenter.default.post(name: Self.appListDidChange, object: self)
+    }
+
+    private func withAppListChangeNotesSuppressed(_ body: () -> Void) {
+        let wasSuppressed = appListChangeNotesSuppressed
+        appListChangeNotesSuppressed = true
+        body()
+        appListChangeNotesSuppressed = wasSuppressed
+    }
+
+    /// The theme module has just written app data behind LC's back (its own LCAppInfo.plist writes, a bundle folder it
+    /// deleted, the custom sort order). Brings the stock list and every live LCAppInfo / LCAppModel in line with the
+    /// files now, so nothing depends on a theme switch or a relaunch any more: the "same IPA again" check after an
+    /// uninstall from the theme, the JIT / tweak folder / JIT script toggles, hidden-flag moves, containers bound from
+    /// the theme. Main thread only; nothing here is written to disk.
+    func handleThemeAppListChange() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.handleThemeAppListChange() }
+            return
+        }
+        // While LC signs a bundle, LCAppInfo.plist is rewritten from a background thread. Wait for that to finish
+        // instead of merging into a dictionary the signer is editing. One retry chain at most, every 0.5 s for as long
+        // as signing lasts; after 20 s go ahead anyway.
+        if UserDefaults.standard.object(forKey: "SigningInProgress") != nil, themeAppListChangeRetries < 40 {
+            guard !themeAppListChangeRetryPending else { return }
+            themeAppListChangeRetryPending = true
+            themeAppListChangeRetries += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self else { return }
+                self.themeAppListChangeRetryPending = false
+                self.handleThemeAppListChange()
+            }
+            return
+        }
+        themeAppListChangeRetries = 0
+        adoptAppInfoChangesFromDisk()
+        refreshMirrorsFromAppInfo()
+        withAppListChangeNotesSuppressed {
+            self.requestAppListSync(reason: "theme", trustMissing: true)
+            self.adoptCustomSortOrderFromDefaults()
+        }
+    }
+
+    /// Replaces the contents of every live LCAppInfo with what its LCAppInfo.plist holds now. Only files whose
+    /// mtime / size changed since the last look are read (LCAppInfo.reloadInfoFromDisk compares and merges in place, so
+    /// every LCAppModel, launch path or signer holding the object sees the new values). Never writes.
+    private func adoptAppInfoChangesFromDisk() {
+        var seen = Set<ObjectIdentifier>()
+        for model in apps + hiddenApps + arm32EmuApps {
+            let info = model.appInfo
+            guard seen.insert(ObjectIdentifier(info)).inserted, !info.autoSaveDisabled,
+                  let path: String = info.bundlePath() else { continue }
+            let plistPath = path + "/LCAppInfo.plist"
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: plistPath),
+                  let mtime = attrs[.modificationDate] as? Date,
+                  let size = attrs[.size] as? NSNumber else { continue }
+            let key = ObjectIdentifier(info)
+            if let stamp = appInfoFileStamps[key], stamp.mtime == mtime, stamp.size == size { continue }
+            appInfoFileStamps[key] = (mtime, size)
+            _ = info.reloadInfoFromDisk()
+        }
+        appInfoFileStamps = appInfoFileStamps.filter { seen.contains($0.key) }
+    }
+
+    /// LCAppModel copies every LCAppInfo value once, in init; the settings screen, the launch path and the list all read
+    /// the copies. Values changed from the theme module are copied over here, only where they differ. Runs inside
+    /// autoSaveDisabled, so the didSet write-backs of those copies write nothing. Left out on purpose: classic mode, the
+    /// LC bundle id switch and SDK version spoof, whose setters do more than store a value (recompute a cache, rewrite
+    /// Info.plist, parse the binary), and which nothing outside LC's own settings writes.
+    private func refreshMirrorsFromAppInfo() {
+        var seen = Set<LCAppModel>()
+        for model in apps + hiddenApps + arm32EmuApps {
+            guard seen.insert(model).inserted else { continue }
+            let info = model.appInfo
+            let wasDisabled = info.autoSaveDisabled
+            info.autoSaveDisabled = true
+            defer { info.autoSaveDisabled = wasDisabled }
+            func sync<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<LCAppModel, T>, _ value: T) {
+                if model[keyPath: keyPath] != value { model[keyPath: keyPath] = value }
+            }
+            sync(\.uiIsJITNeeded, info.isJITNeeded)
+            sync(\.uiHelperProcessesSupport, info.helperProcessesSupport)
+            sync(\.uiIsHidden, info.isHidden)
+            sync(\.uiIsLocked, info.isLocked)
+            sync(\.uiIsShared, info.isShared)
+            sync(\.uiSelectedLanguage, info.selectedLanguage ?? "")
+            sync(\.uiTweakFolder, info.tweakFolder)
+            sync(\.jitLaunchScriptJs, info.jitLaunchScriptJs)
+            sync(\.uiDoSymlinkInbox, info.doSymlinkInbox)
+            sync(\.uiFixFilePickerNew, info.fixFilePickerNew)
+            sync(\.uiFixLocalNotification, info.fixLocalNotification)
+            sync(\.uiFixBackgroundTaskIdentifiers, info.fixBackgroundTaskIdentifiers)
+            sync(\.uiHideLiveContainer, info.hideLiveContainer)
+            sync(\.uiTweakLoaderInjectFailed, info.info()["LCTweakLoaderCantInject"] as? Bool ?? false)
+            sync(\.uiDontInjectTweakLoader, info.dontInjectTweakLoader)
+            sync(\.uiDontLoadTweakLoader, info.dontLoadTweakLoader)
+            sync(\.uiOrientationLock, info.orientationLock)
+            sync(\.uiDontSign, info.dontSign)
+            sync(\.uiSelected32BitEmulator, info.selected32BitEmulator ?? "")
+            sync(\.uiRemark, info.remark ?? "")
+            sync(\.uiIsMultitaskModeSpecificed, info.multitaskSpecified)
+            sync(\.uiIs32bit, info.is32bit)
+            // Rebuilding containers resolves bookmarks and creates folders: only when the list on disk really differs.
+            if info.containerInfo != nil {
+                let diskNames = (info.containerInfo as? [[String : Any]] ?? []).map { ($0["folderName"] as? String) ?? "" }
+                if diskNames != model.uiContainers.map({ $0.folderName }) || model.uiDefaultDataFolder != info.dataUUID {
+                    let selectedFolder = model.uiSelectedContainer?.folderName
+                    let fresh = info.containers
+                    model.uiContainers = fresh
+                    model.uiDefaultDataFolder = info.dataUUID
+                    model.uiSelectedContainer = fresh.first(where: { $0.folderName == selectedFolder })
+                        ?? fresh.first(where: { $0.folderName == model.uiDefaultDataFolder })
+                }
+            }
+        }
+    }
+
+    /// Picks up app folders that appeared without LC's install flow (copied in through Files, another tool...), the way
+    /// the launch scan does: the folder must hold a readable Info.plist with a bundle identifier. Skipped while LC is
+    /// signing, so a bundle that is still being installed is not grabbed from under the install flow; that flow also
+    /// drops a duplicate of its own folder before appending.
+    private func adoptAppsAddedFromDisk() {
+        guard UserDefaults.standard.object(forKey: "SigningInProgress") == nil else { return }
+        let fm = FileManager.default
+        var known = Set(apps.map(Self.appListKey) + hiddenApps.map(Self.appListKey))
+        var roots = [(path: LCPath.bundlePath.path, shared: false)]
+        if LCPath.lcGroupDocPath != LCPath.docPath {
+            roots.append((LCPath.lcGroupBundlePath.path, true))
+        }
+        for root in roots {
+            let folders = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? []).sorted()
+            for folder in folders {
+                guard folder.hasSuffix(".app") else { continue }
+                let key = (root.shared ? "shared|" : "local|") + folder
+                guard !known.contains(key), let info = LCAppInfo(bundlePath: root.path + "/" + folder),
+                      info.bundleIdentifier() != nil else { continue }
+                info.relativeBundlePath = folder
+                info.isShared = root.shared
+                let model = LCAppModel(appInfo: info)
+                if info.isHidden {
+                    hiddenApps.append(model)
+                } else {
+                    apps.append(model)
+                    if multiLCStatus != 2 { addGuestURLSchemes(info.urlSchemes() as! [Any]) }
+                }
+                if info.is32bitEmulator { arm32EmuApps.append(model) }
+                known.insert(key)
+            }
+        }
+    }
+
+    /// LCAppSortManager reads LCCustomSortOrder once, in init. Dragging in the theme module rewrites that key, so pick
+    /// the new order up (the manager then re-sorts its lists itself).
+    private func adoptCustomSortOrderFromDefaults() {
+        let onDisk = LCUtils.appGroupUserDefault.array(forKey: "LCCustomSortOrder") as? [String] ?? []
+        guard onDisk != LCAppSortManager.shared.customSortOrder else { return }
+        LCAppSortManager.shared.customSortOrder = onDisk
     }
 
     private func stopAppListSyncObservers() {

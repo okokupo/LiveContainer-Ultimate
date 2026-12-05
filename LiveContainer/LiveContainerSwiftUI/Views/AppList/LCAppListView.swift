@@ -718,13 +718,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         var appRelativePath = "\(newAppInfo.bundleIdentifier()!.sanitizeNonACSII()).app"
         var outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
         var appToReplace : LCAppModel? = nil
+        // The list in memory can be behind the app folders (an app uninstalled from the theme module a moment ago, one
+        // deleted in Files): reconcile it first, taking a missing folder for real. That runs on the main thread, so when
+        // this code is off the main thread it only lands later; the two filters below therefore also skip entries whose
+        // bundle folder is gone.
+        sharedModel.requestAppListSync(reason: "install", trustMissing: true)
         // Folder exist! show alert for user to choose which bundle to replace
         var sameBundleIdApp = sharedModel.apps.filter { app in
-            return app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
+            guard let path: String = app.appInfo.bundlePath() else { return false }
+            return FileManager.default.fileExists(atPath: path) && app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
         }
         if sameBundleIdApp.count == 0 {
             sameBundleIdApp = sharedModel.hiddenApps.filter { app in
-                return app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
+                guard let path: String = app.appInfo.bundlePath() else { return false }
+                return FileManager.default.fileExists(atPath: path) && app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
             }
             
             // we found a hidden app, we need to authenticate before proceeding
@@ -821,15 +828,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: self)
                 
                 if appToReplace.uiIsHidden {
-                    sharedModel.hiddenApps.removeAll { $0 == appToReplace }
+                    sharedModel.hiddenApps.removeAll { $0 == appToReplace || $0.appInfo.bundlePath() == finalNewApp.bundlePath() }
                     sharedModel.hiddenApps.append(newAppModel)
                 } else {
-                    sharedModel.apps.removeAll { $0 == appToReplace }
+                    sharedModel.apps.removeAll { $0 == appToReplace || $0.appInfo.bundlePath() == finalNewApp.bundlePath() }
                     sharedModel.apps.append(newAppModel)
                 }
 
             } else {
                 let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: self)
+                // Should a list pass have picked this very bundle up while it was still being installed, keep one entry.
+                sharedModel.apps.removeAll { $0.appInfo.bundlePath() == finalNewApp.bundlePath() }
+                sharedModel.hiddenApps.removeAll { $0.appInfo.bundlePath() == finalNewApp.bundlePath() }
+                sharedModel.arm32EmuApps.removeAll { $0.appInfo.bundlePath() == finalNewApp.bundlePath() }
                 sharedModel.apps.append(newAppModel)
                 
                 // add url schemes

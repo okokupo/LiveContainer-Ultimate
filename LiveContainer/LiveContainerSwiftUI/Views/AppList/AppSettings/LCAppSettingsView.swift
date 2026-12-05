@@ -420,6 +420,10 @@ struct LCAppSettingsView: View {
         }
         .navigationTitle(appInfo.displayName())
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            // Pick up data containers bound from the theme module while this screen was closed.
+            self.model.refreshContainersFromDisk()
+        }
         .alert("lc.common.error".loc, isPresented: $errorShow) {
             Button("lc.common.ok".loc, action: {
             })
@@ -681,6 +685,8 @@ struct LCAppSettingsView: View {
             appInfo.setBundlePath(LCPath.lcGroupBundlePath.appendingPathComponent(appInfo.relativeBundlePath).path)
             appInfo.isShared = true
             model.uiIsShared = true
+            // The bundle folder moved to the other root and nothing was saved: tell the theme module explicitly.
+            sharedModel.noteAppListChanged()
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -742,6 +748,8 @@ struct LCAppSettingsView: View {
             for container in model.uiContainers {
                 container.isShared = false
             }
+            // The bundle folder moved to the other root and (without a tweak folder) nothing was saved: tell the theme module.
+            sharedModel.noteAppListChanged()
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
