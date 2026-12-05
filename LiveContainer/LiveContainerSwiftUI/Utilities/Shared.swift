@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 import SafariServices
 import Security
 import Combine
+import os
 
 struct LCPath {
     public static let docPath = {
@@ -108,10 +109,13 @@ class SharedModel: ObservableObject {
 
     /// Posted by `LCAppInfo.setIsHidden:` whenever the flag changed; LC's own UI and tweak modules both go through it.
     static let appHiddenFlagDidChange = Notification.Name("LCAppHiddenFlagDidChange")
+    /// Posted by LCAnimeTheme right before it hands the screen back to the stock list, both with the module bundled
+    /// (built-in mode) and with it injected as a tweak. Matched by name on purpose: no module, no notification.
+    static let themeSettingsDidChange = Notification.Name("LCATSettingsDidChangeNotification")
+    private static let appListSyncLog = Logger(subsystem: "com.kdt.livecontainer", category: "AppListSync")
 
-    private var appFolderWatchers: [DispatchSourceFileSystemObject] = []
+    private var appListSyncObservers: [NSObjectProtocol] = []
     private var appListSyncWorkItem: DispatchWorkItem?
-    private var appHiddenFlagObserver: NSObjectProtocol?
     /// Bundle keys found missing from disk on the previous pass; an app is removed only if it is still missing on the next pass.
     private var appListPendingRemoval = Set<String>()
 
@@ -123,7 +127,9 @@ class SharedModel: ObservableObject {
     /// Drops apps whose bundle folder has been gone from disk for two passes in a row (uninstalled from Files or a tweak
     /// module) and moves apps whose hidden flag was flipped from outside LC into the matching list. Nothing is added
     /// here: LC's own install flow inserts new apps. Main queue only; leaves the lists alone when they already match.
-    func syncAppListsWithDisk() {
+    /// `reason` names the trigger that asked for the pass; it only goes to the log.
+    func syncAppListsWithDisk(reason: String) {
+        let started = DispatchTime.now()
         let all = apps + hiddenApps
         let visible = apps.map(Self.appListKey)
         let hidden = hiddenApps.map(Self.appListKey)
@@ -145,9 +151,10 @@ class SharedModel: ObservableObject {
         let isHiddenNow: (String) -> Bool = { hiddenFlag[$0] ?? false }
         // Apps missing for the first time count as present in this pass, so only confirmed removals reach the plan.
         let plan = AppListSyncPlan.make(visible: visible, hidden: hidden, onDisk: onDisk.union(appListPendingRemoval), isHiddenNow: isHiddenNow)
-        guard !plan.unchanged,
-              let (newVisible, newHidden) = AppListSyncPlan.apply(plan: plan, visible: visible, hidden: hidden, isHiddenNow: isHiddenNow)
-        else { return }
+        let applied = AppListSyncPlan.apply(plan: plan, visible: visible, hidden: hidden, isHiddenNow: isHiddenNow)
+        let elapsedMs = Int(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+        Self.appListSyncLog.debug("sync reason=\(reason, privacy: .public) apps=\(all.count) ms=\(elapsedMs) removed=\(plan.removed.count) moved=\(plan.moved.count) pending=\(appListPendingRemoval.count) applied=\(applied == nil ? "no" : "yes")")
+        guard let (newVisible, newHidden) = applied else { return }
         let byKey = Dictionary(all.map { (Self.appListKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         if newVisible != visible {
             apps = newVisible.compactMap { byKey[$0] }
@@ -157,65 +164,59 @@ class SharedModel: ObservableObject {
         }
     }
 
-    /// Coalesces a burst of folder events (one uninstall touches many files) into a single sync shortly after the last
-    /// one, so in-between states of an install or a replacement can settle before anything is judged missing.
+    /// Coalesces a burst of triggers into a single sync shortly after the last one, so in-between states of an install
+    /// or a replacement can settle before anything is judged missing.
     func scheduleAppListSync() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.scheduleAppListSync() }
             return
         }
         appListSyncWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.syncAppListsWithDisk() }
+        let item = DispatchWorkItem { [weak self] in self?.syncAppListsWithDisk(reason: "scheduled") }
         appListSyncWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
     }
 
-    /// Watches the app folders with a kqueue-backed DispatchSource (public API) so deletions made outside LC show up in
-    /// the stock list without a relaunch, and listens for hidden-flag changes. Main queue only; safe to call again.
-    func startAppFolderWatcherIfPossible() {
+    /// One sync pass right away, for the moments the stock list is about to be shown or the app has just come back.
+    func requestAppListSync(reason: String) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.startAppFolderWatcherIfPossible() }
+            DispatchQueue.main.async { [weak self] in self?.requestAppListSync(reason: reason) }
             return
         }
-        stopAppFolderWatcher()
-        var roots = [LCPath.bundlePath]
-        if LCPath.lcGroupBundlePath.path != LCPath.bundlePath.path {
-            roots.append(LCPath.lcGroupBundlePath)
-        }
-        for root in roots {
-            let fd = open(root.path, O_EVTONLY)
-            guard fd >= 0 else {
-                NSLog("[LC] app list watcher: cannot open %@", root.path)
-                continue
-            }
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: DispatchQueue.global(qos: .utility))
-            source.setEventHandler { [weak self, weak source] in
-                guard let source = source else { return }
-                if source.data.contains(.delete) || source.data.contains(.rename) {
-                    // The watched folder itself is gone or renamed: start over so the folder at this path is watched again.
-                    self?.scheduleAppListSync()
-                    DispatchQueue.main.async { self?.startAppFolderWatcherIfPossible() }
-                    return
-                }
-                self?.scheduleAppListSync()
-            }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            appFolderWatchers.append(source)
-        }
-        appHiddenFlagObserver = NotificationCenter.default.addObserver(forName: Self.appHiddenFlagDidChange, object: nil, queue: .main) { [weak self] _ in
-            self?.scheduleAppListSync()
-        }
-        NSLog("[LC] app list watcher: watching %ld of %ld app folder(s)", appFolderWatchers.count, roots.count)
+        appListSyncWorkItem?.cancel()
+        appListSyncWorkItem = nil
+        syncAppListsWithDisk(reason: reason)
     }
 
-    private func stopAppFolderWatcher() {
-        appFolderWatchers.forEach { $0.cancel() } // each cancel handler closes its descriptor
-        appFolderWatchers.removeAll()
-        if let observer = appHiddenFlagObserver {
-            NotificationCenter.default.removeObserver(observer)
-            appHiddenFlagObserver = nil
+    /// Passive hooks only: the hidden flag, the app coming back to the foreground, and the theme module handing the
+    /// screen back to the stock list. No file descriptors, no polling and no writes of its own. Main queue only; safe
+    /// to call again.
+    func startAppListSyncObservers() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.startAppListSyncObservers() }
+            return
         }
+        stopAppListSyncObservers()
+        let center = NotificationCenter.default
+        appListSyncObservers = [
+            center.addObserver(forName: Self.appHiddenFlagDidChange, object: nil, queue: .main) { [weak self] _ in
+                self?.requestAppListSync(reason: "hiddenFlag")
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.requestAppListSync(reason: "didBecomeActive")
+            },
+            center.addObserver(forName: Self.themeSettingsDidChange, object: nil, queue: .main) { [weak self] _ in
+                self?.requestAppListSync(reason: "themeSettings")
+            },
+            center.addObserver(forName: LCBuiltInModulesManager.themeModeDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.requestAppListSync(reason: "themeMode")
+            },
+        ]
+    }
+
+    private func stopAppListSyncObservers() {
+        appListSyncObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        appListSyncObservers.removeAll()
     }
 }
 
