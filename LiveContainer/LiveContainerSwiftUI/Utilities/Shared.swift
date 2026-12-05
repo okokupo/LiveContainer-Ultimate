@@ -177,6 +177,24 @@ class SharedModel: ObservableObject {
         let elapsedMs = Int(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
         Self.appListSyncLog.debug("sync reason=\(reason, privacy: .public) apps=\(all.count) ms=\(elapsedMs) removed=\(plan.removed.count) moved=\(plan.moved.count) pending=\(self.appListPendingRemoval.count) applied=\(applied == nil ? "no" : "yes")")
         guard let (newVisible, newHidden) = applied else { return }
+        // Confirmed uninstalled: retire the LCAppInfo of every model that described such a bundle, before the lists
+        // let go of it. A view, a cache or arm32EmuApps may keep the object alive, and the same IPA installed again
+        // lands at the same bundle path: looked up by that path (the built-in theme module does so), the leftover
+        // passes for the new app, reports the previous install's data containers and, given a setter, saves its old
+        // values into the new app's LCAppInfo.plist. A retired object remembers no container and saves nothing.
+        // Memory only.
+        if !plan.removed.isEmpty {
+            let removedKeys = Set(plan.removed)
+            var retired = Set<ObjectIdentifier>()
+            for model in apps + hiddenApps + arm32EmuApps where removedKeys.contains(Self.appListKey(model)) {
+                model.appInfo.autoSaveDisabled = true
+                model.appInfo.containerInfo = nil
+                model.appInfo.dataUUID = nil
+                retired.insert(ObjectIdentifier(model))
+            }
+            // arm32EmuApps is not rebuilt below, so an uninstalled entry would stay there until the next launch.
+            if !arm32EmuApps.isEmpty { arm32EmuApps.removeAll { retired.contains(ObjectIdentifier($0)) } }
+        }
         let byKey = Dictionary(all.map { (Self.appListKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         if newVisible != visible {
             apps = newVisible.compactMap { byKey[$0] }
