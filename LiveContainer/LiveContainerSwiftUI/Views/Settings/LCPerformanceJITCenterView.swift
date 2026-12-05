@@ -13,7 +13,9 @@ import UniformTypeIdentifiers
 struct LCPerformanceJITCenterView: View {
     @EnvironmentObject private var sharedModel: SharedModel
 
-    @State private var snapshot = LCUltimateDiagnosticSnapshot.capture()
+    // Placeholder only. @State initial values are evaluated on every parent body pass, and the full snapshot
+    // includes a synchronous network probe; the real snapshot is taken in onAppear below.
+    @State private var snapshot = LCUltimateDiagnosticSnapshot.capture(skipNetworkProbe: true)
     @State private var isBusy = false
     @State private var busyStatus = ""
     @State private var alertTitle = ""

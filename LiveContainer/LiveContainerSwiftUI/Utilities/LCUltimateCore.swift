@@ -839,8 +839,10 @@ struct LCUltimateDiagnosticSnapshot {
     let lastJITTimestamp: Date?
     let lastJITLogs: [String]
 
-    static func capture() -> LCUltimateDiagnosticSnapshot {
-        let raw = (NSExtension.inspectHostEntitlementsAndMemory() as? [String: Any]) ?? [:]
+    static func capture(skipNetworkProbe: Bool = false) -> LCUltimateDiagnosticSnapshot {
+        // The host snapshot includes a synchronous TCP probe of 10.7.0.1:62078 that can block the main thread
+        // for its full timeout when nothing answers. Placeholder callers skip it and take the full snapshot later.
+        let raw: [String: Any] = skipNetworkProbe ? [:] : ((NSExtension.inspectHostEntitlementsAndMemory() as? [String: Any]) ?? [:])
         let signed = (raw["signedEntitlements"] as? [String: Any]) ?? [:]
         let profile = (raw["profileEntitlements"] as? [String: Any]) ?? [:]
         let info = (raw["infoPlist"] as? [String: Any]) ?? [:]
