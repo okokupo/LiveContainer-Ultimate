@@ -76,6 +76,8 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
         Task {
             await Self.initMiscellaneous()
         }
+        // The stock list follows app-folder deletions and hidden-flag changes made outside LC without a relaunch.
+        DataManager.shared.model.startAppFolderWatcherIfPossible()
     }
     private static func initMiscellaneous() async {
         let fm = FileManager()

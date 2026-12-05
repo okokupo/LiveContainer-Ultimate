@@ -546,6 +546,8 @@
 - (void)setIsHidden:(bool)isHidden {
     _info[@"isHidden"] = [NSNumber numberWithBool:isHidden];
     [self save];
+    // Also flipped from outside LC's own UI (e.g. a tweak module): SharedModel listens and moves the app between its lists.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"LCAppHiddenFlagDidChange" object:self];
     
 }
 
